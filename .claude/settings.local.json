@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "WebFetch(domain:github.com)",
+      "Bash(git -C /Users/mart/Code/assemblyai-mcp ls-tree:*)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "WebSearch",
+      "WebFetch(domain:docs.railway.com)",
+      "WebFetch(domain:www.assemblyai.com)",
+      "Bash(pip show:*)",
+      "WebFetch(domain:gofastmcp.com)",
+      "Bash(python3:*)",
+      "Bash(curl:*)",
+      "Bash(__NEW_LINE_de6da7acbf551cc7__ echo \"=== POST /mcp \\(initialize\\) ===\")"
+    ]
+  }
+}
