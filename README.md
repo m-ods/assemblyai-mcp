@@ -8,10 +8,12 @@ A Model Context Protocol (MCP) server that integrates with AssemblyAI's transcri
 
 ## Features
 
-- **File Upload**: Upload audio/video files up to 2.2GB to AssemblyAI
-- **Transcription**: Submit files for transcription with automatic language detection
+- **File Upload**: Upload local audio/video files up to 2.2GB to AssemblyAI (local/stdio mode)
+- **Transcription**: Transcribe uploaded files, public URLs, or files uploaded in ChatGPT, with automatic language detection
 - **Speaker Diarization**: Identify and label different speakers in audio
 - **Status Checking**: Poll for transcription status and retrieve results
+- **Ask the Transcript**: Summarize, extract action items, or ask questions via AssemblyAI's LLM Gateway
+- **ChatGPT Ready**: Tool annotations and `openai/fileParams` for the ChatGPT Apps SDK
 - **Railway Deployment**: Easy deployment to Railway for remote access
 
 ## Prerequisites
@@ -65,6 +67,10 @@ Add to your Claude Desktop configuration (`~/Library/Application Support/Claude/
 
 Upload an audio or video file to AssemblyAI.
 
+> Only available in local (stdio) mode. It reads from the disk of the machine running
+> the server, so it is not registered on remote deployments; remote clients pass a URL
+> or a ChatGPT file to `transcribe` instead.
+
 **Parameters:**
 - `file_path` (string, required): Path to the audio/video file
 
@@ -88,8 +94,9 @@ upload_file("/path/to/audio.mp3")
 
 Submit a file for transcription and wait for completion.
 
-**Parameters:**
-- `upload_url` (string, required): The URL returned from `upload_file()`
+**Parameters** (pass exactly one of `upload_url` or `file`):
+- `upload_url` (string, optional): The URL returned from `upload_file()`, or any public audio/video URL
+- `file` (object, optional): A file uploaded in ChatGPT (`download_url`, `file_id`, `mime_type`, `file_name`). ChatGPT fills this in automatically via `_meta["openai/fileParams"]`.
 - `language_code` (string, optional): Language code ('en', 'es', 'fr', etc.). Auto-detected if not specified.
 - `speaker_labels` (boolean, optional): Enable speaker diarization (default: false)
 
@@ -128,6 +135,8 @@ Submit a file for transcription and wait for completion.
   ]
 }
 ```
+
+Utterances include `speaker`, `text`, `start`, `end`, and `confidence`. Per-word data is omitted to keep responses small.
 
 **On timeout (>10 minutes):**
 ```json
@@ -181,6 +190,28 @@ Get the status and results of a transcript by ID.
 ```python
 get_transcript_status("abc123")
 ```
+
+### 4. ask_transcript
+
+Run a prompt over a completed transcript using [AssemblyAI's LLM Gateway](https://www.assemblyai.com/docs/llm-gateway).
+
+**Parameters:**
+- `transcript_id` (string, required): ID of a completed transcript
+- `prompt` (string, required): What to do, e.g. "Summarize in 3 bullets" or "Draft a follow-up email"
+- `model` (string, optional): LLM Gateway model ID. Defaults to the `LLM_MODEL` env var, or `claude-sonnet-4-5-20250929`.
+
+**Returns:**
+```json
+{
+  "transcript_id": "abc123",
+  "response": "- Point one\n- Point two\n- Point three"
+}
+```
+
+## Errors
+
+Tool failures are returned as MCP errors (`isError: true`) with a readable message, so
+clients and models can tell a failed call from a successful one.
 
 ## Usage Examples
 
@@ -247,22 +278,37 @@ railway up
 3. Set environment variables in Railway dashboard:
 ```
 ASSEMBLYAI_API_KEY=your_api_key_here
+MCP_SECRET=a_long_random_string   # recommended, e.g. `openssl rand -hex 16`
+LLM_MODEL=claude-sonnet-4-5-20250929  # optional, used by ask_transcript
 ```
+
+A remote deployment spends on the configured API key for every caller. When `MCP_SECRET`
+is set, the endpoint moves from `/mcp` to `/mcp/<MCP_SECRET>`, so knowing the host alone
+isn't enough to use it. Treat the full URL like a credential.
 
 ### 3. Connect to Your Railway Server
 
-Update your Claude Desktop configuration to use the Railway server:
+The server speaks streamable HTTP at `/mcp` (or `/mcp/<MCP_SECRET>`). Point any MCP
+client that supports remote servers at that URL:
 
 ```json
 {
   "mcpServers": {
     "assemblyai": {
-      "url": "https://your-app.up.railway.app",
-      "transport": "sse"
+      "type": "http",
+      "url": "https://your-app.up.railway.app/mcp/<MCP_SECRET>"
     }
   }
 }
 ```
+
+### 4. Connect from ChatGPT
+
+In ChatGPT, enable developer mode, add a custom connector, and use the same URL
+(`https://your-app.up.railway.app/mcp/<MCP_SECRET>`). You can then upload an audio or
+video file in the chat and ask for a transcript: `transcribe` declares its `file`
+parameter in `_meta["openai/fileParams"]`, so ChatGPT passes the upload's download URL
+straight to AssemblyAI.
 
 ## Error Handling
 
@@ -317,6 +363,8 @@ Video files will have their audio extracted automatically.
 ## Security
 
 - API keys are loaded from environment variables, never hardcoded
+- `upload_file` (local disk access) is only exposed over stdio, never on remote deployments
+- Optional `MCP_SECRET` path for remote deployments
 - Files are validated before upload (size, existence, readability)
 - All HTTP requests use HTTPS
 - No file data is stored on the server (ephemeral processing only)

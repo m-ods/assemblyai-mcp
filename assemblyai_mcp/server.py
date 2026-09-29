@@ -3,16 +3,22 @@
 import asyncio
 import json
 import os
+import sys
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel, WithJsonSchema
 
 # Constants
 BASE_URL = "https://api.assemblyai.com/v2"
 UPLOAD_ENDPOINT = f"{BASE_URL}/upload"
 TRANSCRIPT_ENDPOINT = f"{BASE_URL}/transcript"
+LLM_GATEWAY_ENDPOINT = "https://llm-gateway.assemblyai.com/v1/chat/completions"
+DEFAULT_LLM_MODEL = os.getenv("LLM_MODEL", "claude-sonnet-4-5-20250929")
 POLL_INTERVAL = 3  # seconds between status checks
 DEFAULT_TIMEOUT = 600  # 10 minutes max wait
 MAX_FILE_SIZE = 2.2 * 1024**3  # 2.2GB
@@ -300,9 +306,15 @@ async def _poll_until_ready(
 
 
 # Initialize FastMCP server
-# Use 0.0.0.0 if PORT is set (Railway/cloud), otherwise 127.0.0.1 (local)
-host = "0.0.0.0" if os.getenv("PORT") else "127.0.0.1"
+# PORT set means a remote deployment (Railway/cloud) over streamable HTTP;
+# otherwise we run locally over stdio.
+REMOTE = bool(os.getenv("PORT"))
+host = "0.0.0.0" if REMOTE else "127.0.0.1"
 port = int(os.getenv("PORT", "8000"))
+
+# Optional shared secret for remote deployments: the endpoint becomes /mcp/<secret>
+# so the server can't be used (on our API key) by anyone who only knows the host.
+MCP_SECRET = os.getenv("MCP_SECRET")
 
 mcp = FastMCP(
     name="AssemblyAI",
@@ -310,10 +322,42 @@ mcp = FastMCP(
     port=port,
     json_response=True,
     stateless_http=True,
+    streamable_http_path=f"/mcp/{MCP_SECRET}" if MCP_SECRET else "/mcp",
 )
 
 
-@mcp.tool()
+class ChatGPTFile(BaseModel):
+    """File object ChatGPT sends for params listed in _meta["openai/fileParams"]."""
+
+    download_url: str
+    file_id: str
+    mime_type: Optional[str] = None
+    file_name: Optional[str] = None
+
+
+# OpenAI's plugin review wants the file param as a plain inline object declaring all
+# four properties, with only download_url and file_id required (no $ref / anyOf null).
+CHATGPT_FILE_SCHEMA = {
+    "type": "object",
+    "description": "An audio or video file the user uploaded in ChatGPT",
+    "properties": {
+        "download_url": {"type": "string"},
+        "file_id": {"type": "string"},
+        "mime_type": {"type": "string"},
+        "file_name": {"type": "string"},
+    },
+    "required": ["download_url", "file_id"],
+}
+
+
+def _slim_utterances(utterances: list) -> list:
+    """Drop per-word data from utterances; it is ~85% of the payload and rarely needed."""
+    return [
+        {k: u.get(k) for k in ("speaker", "text", "start", "end", "confidence")}
+        for u in utterances
+    ]
+
+
 async def upload_file(file_path: str) -> str:
     """
     Upload an audio or video file to AssemblyAI.
@@ -345,23 +389,42 @@ async def upload_file(file_path: str) -> str:
         }, indent=2)
 
     except Exception as e:
-        return f"Error: {str(e)}"
+        raise ToolError(str(e)) from e
 
 
-@mcp.tool()
+# upload_file reads from the disk of the machine running the server. That is the
+# user's machine over stdio, but on a remote deployment it would be the server's own
+# filesystem, so only expose it locally. Remote clients pass a URL or file to transcribe.
+if not REMOTE:
+    mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=False, openWorldHint=False
+        ),
+    )(upload_file)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, openWorldHint=True
+    ),
+    meta={"openai/fileParams": ["file"]},
+)
 async def transcribe(
-    upload_url: str,
+    upload_url: Optional[str] = None,
+    file: Annotated[Optional[ChatGPTFile], WithJsonSchema(CHATGPT_FILE_SCHEMA)] = None,
     language_code: Optional[str] = None,
     speaker_labels: bool = False,
 ) -> str:
     """
-    Submit a file for transcription and wait for completion.
+    Transcribe speech from an audio or video file and wait for completion.
 
-    This tool submits an uploaded file (from upload_file()) for transcription
-    and polls until the transcription is complete or times out (10 minutes).
+    Pass exactly one source: upload_url (a URL from upload_file(), or any public
+    audio/video URL such as mp3, wav, mp4, mov, webm) or file (a file uploaded in
+    ChatGPT). Polls until the transcription is complete or times out (10 minutes).
 
     Args:
-        upload_url: The URL returned from upload_file()
+        upload_url: URL from upload_file(), or a public audio/video URL
+        file: A file the user uploaded in ChatGPT (sent automatically by ChatGPT)
         language_code: Optional language code ('en', 'es', 'fr', etc.).
                       If not specified, language is auto-detected.
         speaker_labels: Enable speaker diarization to identify different speakers
@@ -382,9 +445,13 @@ async def transcribe(
     try:
         api_key = get_api_key()
 
+        audio_url = file.download_url if file else upload_url
+        if not audio_url:
+            raise ValueError("Provide upload_url or file")
+
         # Submit transcription job
         transcript_id = await _submit_transcription(
-            upload_url,
+            audio_url,
             api_key,
             language_code,
             speaker_labels,
@@ -409,21 +476,24 @@ async def transcribe(
 
         # Include speaker labels if requested
         if speaker_labels and result.get("utterances"):
-            response["utterances"] = result.get("utterances")
+            response["utterances"] = _slim_utterances(result.get("utterances"))
 
         # Include word-level data
         if result.get("words"):
             response["word_count"] = len(result.get("words"))
             # Don't include full words array to keep response manageable
-            # Users can get it via get_transcript_status if needed
 
         return json.dumps(response, indent=2)
 
     except Exception as e:
-        return f"Error: {str(e)}"
+        raise ToolError(str(e)) from e
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, openWorldHint=False
+    ),
+)
 async def get_transcript_status(transcript_id: str) -> str:
     """
     Get the status and results of a transcript by ID.
@@ -458,13 +528,13 @@ async def get_transcript_status(transcript_id: str) -> str:
             response = await client.get(url, headers=headers)
 
             if response.status_code == 401 or response.status_code == 403:
-                return "Error: Invalid API key"
+                raise ToolError("Invalid API key")
 
-            if response.status_code == 404:
-                return f"Error: Transcript not found: {transcript_id}"
+            if response.status_code in (400, 404):
+                raise ToolError(f"Transcript not found: {transcript_id}")
 
             if response.status_code != 200:
-                return f"Error: Failed to get transcript (HTTP {response.status_code})"
+                raise ToolError(f"Failed to get transcript (HTTP {response.status_code})")
 
             result = response.json()
 
@@ -485,7 +555,7 @@ async def get_transcript_status(transcript_id: str) -> str:
                 })
 
                 if result.get("utterances"):
-                    response_data["utterances"] = result.get("utterances")
+                    response_data["utterances"] = _slim_utterances(result.get("utterances"))
 
             elif status == "error":
                 response_data["error"] = result.get("error", "Unknown error")
@@ -495,22 +565,89 @@ async def get_transcript_status(transcript_id: str) -> str:
 
             return json.dumps(response_data, indent=2)
 
+    except ToolError:
+        raise
     except httpx.RequestError as e:
-        return f"Error: Network error: {str(e)}"
+        raise ToolError(f"Network error: {str(e)}") from e
     except Exception as e:
-        return f"Error: {str(e)}"
+        raise ToolError(str(e)) from e
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, openWorldHint=False
+    ),
+)
+async def ask_transcript(
+    transcript_id: str,
+    prompt: str,
+    model: Optional[str] = None,
+) -> str:
+    """
+    Run a prompt over a completed transcript using AssemblyAI's LLM Gateway.
+
+    Use after transcribe() to summarize, extract action items, draft an email,
+    answer questions about the recording, and similar.
+
+    Args:
+        transcript_id: ID of a completed transcript (from transcribe())
+        prompt: What to do with the transcript, e.g. "Summarize in 3 bullets"
+        model: Optional LLM Gateway model ID (defaults to LLM_MODEL env var)
+
+    Returns:
+        JSON string with the model's response
+    """
+    try:
+        api_key = get_api_key()
+        headers = {"Authorization": api_key}
+
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            response = await client.get(
+                f"{TRANSCRIPT_ENDPOINT}/{transcript_id}", headers=headers
+            )
+            if response.status_code in (400, 404):
+                raise ToolError(f"Transcript not found: {transcript_id}")
+            response.raise_for_status()
+            transcript = response.json()
+            if transcript.get("status") != "completed":
+                raise ToolError(f"Transcript is {transcript.get('status')}, not completed")
+
+            response = await client.post(
+                LLM_GATEWAY_ENDPOINT,
+                headers=headers,
+                json={
+                    "model": model or DEFAULT_LLM_MODEL,
+                    "max_tokens": 1500,
+                    "messages": [{
+                        "role": "user",
+                        "content": f"{prompt}\n\nTranscript:\n{transcript.get('text', '')}",
+                    }],
+                },
+            )
+            if response.status_code != 200:
+                raise ToolError(f"LLM Gateway error (HTTP {response.status_code}): {response.text[:300]}")
+
+            answer = response.json()["choices"][0]["message"]["content"]
+            return json.dumps({"transcript_id": transcript_id, "response": answer}, indent=2)
+
+    except ToolError:
+        raise
+    except httpx.RequestError as e:
+        raise ToolError(f"Network error: {str(e)}") from e
+    except Exception as e:
+        raise ToolError(str(e)) from e
 
 
 def main():
     """Entry point for the MCP server."""
-    # Detect transport based on PORT environment variable
-    if os.getenv("PORT"):
+    # Log to stderr: over stdio, stdout is the JSON-RPC channel.
+    if REMOTE:
         # Railway/cloud deployment - use streamable-http transport
-        print(f"Starting MCP server with streamable-http transport on {host}:{port}", flush=True)
+        print(f"Starting MCP server with streamable-http transport on {host}:{port}", file=sys.stderr, flush=True)
         mcp.run(transport="streamable-http")
     else:
         # Local development - use stdio transport
-        print("Starting MCP server with stdio transport", flush=True)
+        print("Starting MCP server with stdio transport", file=sys.stderr, flush=True)
         mcp.run(transport="stdio")
 
 
