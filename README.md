@@ -1,3 +1,7 @@
+## $\color{red}{\text{Replaced on September 29, 2026 by }}$: https://github.com/AssemblyAI/assemblyai-mcp
+
+
+
 # AssemblyAI MCP Server
 
 A Model Context Protocol (MCP) server that integrates with AssemblyAI's transcription API, enabling AI assistants to upload audio/video files and retrieve transcriptions.
